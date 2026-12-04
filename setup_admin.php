@@ -2,35 +2,47 @@
 declare(strict_types=1);
 require_once __DIR__ . '/src/helpers.php';
 
-$adminCount = (int) db()->query("SELECT COUNT(*) FROM users WHERE role = 'admin'")->fetchColumn();
-if ($adminCount > 0) {
-    flash('error', 'An owner account already exists. Please log in.');
-    redirect('login.php');
+$userCount = (int) db()->query('SELECT COUNT(*) FROM users')->fetchColumn();
+if ($userCount > 0) {
+    flash('error', 'Initial setup is already complete. Please log in.');
+    redirect('login.php?workspace=admin');
 }
 
 $error = '';
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     verify_csrf();
-    $name = trim((string) ($_POST['name'] ?? ''));
-    $email = strtolower(trim((string) ($_POST['email'] ?? '')));
-    $password = (string) ($_POST['password'] ?? '');
-    $confirmation = (string) ($_POST['password_confirmation'] ?? '');
+    $ownerName = trim((string) ($_POST['owner_name'] ?? ''));
+    $ownerEmail = strtolower(trim((string) ($_POST['owner_email'] ?? '')));
+    $ownerPassword = (string) ($_POST['owner_password'] ?? '');
+    $adminName = trim((string) ($_POST['admin_name'] ?? ''));
+    $adminEmail = strtolower(trim((string) ($_POST['admin_email'] ?? '')));
+    $adminPassword = (string) ($_POST['admin_password'] ?? '');
 
-    if ($name === '' || mb_strlen($name) > 120 || !filter_var($email, FILTER_VALIDATE_EMAIL) || mb_strlen($email) > 190) {
-        $error = 'Enter a valid name and email address.';
-    } elseif (strlen($password) < 12) {
-        $error = 'Choose a password with at least 12 characters.';
-    } elseif ($password !== $confirmation) {
-        $error = 'The password confirmation does not match.';
+    $validOwner = $ownerName !== '' && mb_strlen($ownerName) <= 120
+        && filter_var($ownerEmail, FILTER_VALIDATE_EMAIL) && mb_strlen($ownerEmail) <= 190
+        && strlen($ownerPassword) >= 12;
+    $validAdmin = $adminName !== '' && mb_strlen($adminName) <= 120
+        && filter_var($adminEmail, FILTER_VALIDATE_EMAIL) && mb_strlen($adminEmail) <= 190
+        && strlen($adminPassword) >= 12;
+
+    if (!$validOwner || !$validAdmin || $ownerEmail === $adminEmail) {
+        $error = 'Enter separate valid owner and admin emails, and passwords with at least 12 characters.';
     } else {
+        $pdo = db();
         try {
-            $insert = db()->prepare("INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'admin')");
-            $insert->execute([$name, $email, password_hash($password, PASSWORD_DEFAULT)]);
-            flash('success', 'Owner account created. Log in to manage your shop.');
-            redirect('login.php');
+            $pdo->beginTransaction();
+            $insert = $pdo->prepare('INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)');
+            $insert->execute([$ownerName, $ownerEmail, password_hash($ownerPassword, PASSWORD_DEFAULT), 'owner']);
+            $insert->execute([$adminName, $adminEmail, password_hash($adminPassword, PASSWORD_DEFAULT), 'admin']);
+            $pdo->commit();
+            flash('success', 'Owner and admin accounts created. Log in with either account.');
+            redirect('login.php?workspace=admin');
         } catch (PDOException $exception) {
+            if ($pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
             if (($exception->errorInfo[0] ?? '') === '23000') {
-                $error = 'An account already uses that email address.';
+                $error = 'Those email addresses must be different and not already in use.';
             } else {
                 throw $exception;
             }
@@ -38,18 +50,21 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-page_start('Set up shop owner');
+page_start('Set up the shop');
 ?>
-<section class="auth-layout"><div class="auth-intro"><p class="eyebrow">ONE-TIME SETUP</p><h1>Set up the<br><em>shop owner.</em></h1><p>This page only works while the database has no owner account.</p></div>
+<section class="auth-layout"><div class="auth-intro"><p class="eyebrow">ONE-TIME SETUP</p><h1>Set up the<br><em>shop.</em></h1><p>Create separate owner and admin logins. The owner sees the store overview; the admin runs daily operations.</p></div>
     <form class="form-panel" method="post" action="setup_admin.php">
         <h2>Owner account</h2>
         <?php if ($error !== ''): ?><p class="notice notice-error" role="alert"><?= h($error) ?></p><?php endif; ?>
         <?= csrf_field() ?>
-        <label for="name">Your name</label><input id="name" name="name" type="text" maxlength="120" autocomplete="name" required value="<?= h($_POST['name'] ?? '') ?>">
-        <label for="email">Email address</label><input id="email" name="email" type="email" maxlength="190" autocomplete="email" required value="<?= h($_POST['email'] ?? '') ?>">
-        <label for="password">Password (12+ characters)</label><input id="password" name="password" type="password" minlength="12" autocomplete="new-password" required>
-        <label for="password-confirmation">Confirm password</label><input id="password-confirmation" name="password_confirmation" type="password" minlength="12" autocomplete="new-password" required>
-        <button class="button button-orange" type="submit">Create owner account</button>
+        <label for="owner-name">Owner name</label><input id="owner-name" name="owner_name" type="text" maxlength="120" autocomplete="name" required value="<?= h($_POST['owner_name'] ?? '') ?>">
+        <label for="owner-email">Owner email</label><input id="owner-email" name="owner_email" type="email" maxlength="190" autocomplete="email" required value="<?= h($_POST['owner_email'] ?? '') ?>">
+        <label for="owner-password">Owner password (12+ characters)</label><input id="owner-password" name="owner_password" type="password" minlength="12" autocomplete="new-password" required>
+        <h2>Admin account</h2>
+        <label for="admin-name">Admin name</label><input id="admin-name" name="admin_name" type="text" maxlength="120" required value="<?= h($_POST['admin_name'] ?? '') ?>">
+        <label for="admin-email">Admin email</label><input id="admin-email" name="admin_email" type="email" maxlength="190" required value="<?= h($_POST['admin_email'] ?? '') ?>">
+        <label for="admin-password">Admin password (12+ characters)</label><input id="admin-password" name="admin_password" type="password" minlength="12" autocomplete="new-password" required>
+        <button class="button button-orange" type="submit">Create both accounts</button>
     </form>
 </section>
 <?php page_end(); ?>

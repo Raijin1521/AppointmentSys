@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 require_once __DIR__ . '/src/helpers.php';
-$user = require_role('customer');
+$user = require_role('user');
 $pdo = db();
 $error = '';
 
@@ -13,43 +13,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $time = trim((string) ($_POST['time'] ?? ''));
     $phone = trim((string) ($_POST['phone'] ?? ''));
 
-    if ($serviceId < 1 || $barberId < 1 || !valid_date($date) || mb_strlen($phone) > 40) {
+    if ($serviceId < 1 || $barberId < 1 || !valid_date($date) || !valid_time($time) || mb_strlen($phone) > 40) {
         $error = 'Choose a valid service, barber, date, and time.';
     } else {
-        try {
-            $pdo->beginTransaction();
-            if (!appointment_slot_is_available($pdo, $barberId, $serviceId, $date, $time)) {
-                $pdo->rollBack();
-                $error = 'That time is no longer available. Please choose another open slot.';
-            } else {
-                $durationQuery = $pdo->prepare('SELECT duration_minutes FROM services WHERE id = ? AND is_active = 1');
-                $durationQuery->execute([$serviceId]);
-                $duration = (int) $durationQuery->fetchColumn();
-                $start = new DateTimeImmutable($date . ' ' . $time);
-                $end = $start->modify('+' . $duration . ' minutes');
-                $insert = $pdo->prepare(
-                    "INSERT INTO appointments (customer_id, customer_name, customer_email, customer_phone, barber_id, service_id, starts_at, ends_at, created_by)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                );
-                $insert->execute([
-                    $user['id'], $user['name'], $user['email'], $phone, $barberId, $serviceId,
-                    $start->format('Y-m-d H:i:s'), $end->format('Y-m-d H:i:s'), $user['id'],
-                ]);
-                $pdo->commit();
-                flash('success', 'Your appointment has been booked.');
-                redirect('customer_dashboard.php');
-            }
-        } catch (Throwable $exception) {
-            if ($pdo->inTransaction()) {
-                $pdo->rollBack();
-            }
-            throw $exception;
+        $serviceCheck = $pdo->prepare('SELECT price, duration_minutes FROM services WHERE id = ? AND is_active = 1');
+        $serviceCheck->execute([$serviceId]);
+        $serviceInfo = $serviceCheck->fetch();
+        if (!$serviceInfo || (float) $serviceInfo['price'] <= 0) {
+            $error = 'Choose an active service with a price greater than zero.';
+        } elseif (!appointment_slot_is_available($pdo, $barberId, $serviceId, $date, $time)) {
+            $error = 'That start time is unavailable or overlaps another appointment. Please choose a different listed time.';
+        } else {
+            $_SESSION['pending_checkout'] = [
+                'service_id' => $serviceId,
+                'barber_id' => $barberId,
+                'date' => $date,
+                'time' => $time,
+                'phone' => $phone,
+                'quoted_price' => (float) $serviceInfo['price'],
+                'quoted_duration' => (int) $serviceInfo['duration_minutes'],
+            ];
+            redirect('demo_checkout.php');
         }
     }
 }
 
-$services = $pdo->query('SELECT id, name, price, duration_minutes FROM services WHERE is_active = 1 ORDER BY name')->fetchAll();
-$barbers = $pdo->query("SELECT id, name FROM users WHERE role = 'barber' AND is_active = 1 ORDER BY name")->fetchAll();
+$services = $pdo->query('SELECT id, name, price, duration_minutes, buffer_minutes FROM services WHERE is_active = 1 ORDER BY name')->fetchAll();
+$barbers = $pdo->query('SELECT id, name FROM barbers WHERE is_active = 1 ORDER BY name')->fetchAll();
 $selectedService = (int) ($_POST['service_id'] ?? $_GET['service_id'] ?? 0);
 $selectedBarber = (int) ($_POST['barber_id'] ?? $_GET['barber_id'] ?? 0);
 $selectedDate = (string) ($_POST['date'] ?? $_GET['date'] ?? '');
@@ -59,14 +49,14 @@ $slots = $selectedService > 0 && $selectedBarber > 0 && valid_date($selectedDate
 
 page_start('Book an appointment');
 ?>
-<section class="dashboard-heading"><div><p class="eyebrow">FIND YOUR TIME</p><h1>Book a <em>chair.</em></h1><p class="muted">Times shown are checked against the barber's schedule and existing appointments.</p></div></section>
+<section class="dashboard-heading"><div><p class="eyebrow">BOOK YOUR VISIT</p><h1>Book a <em>chair.</em></h1><p class="muted">Choose a service and a time. A <?= APPOINTMENT_DEPOSIT_PERCENT ?>% demo deposit completes your booking; no real payment details or money are used.</p></div></section>
 <section class="booking-page-grid">
     <div class="booking-forms">
     <form class="form-panel" method="get" action="book_appointment.php">
         <h2>Appointment details</h2>
-        <label for="service-id">Service</label><select id="service-id" name="service_id" required>
+        <label for="service-id">Service</label><select id="service-id" name="service_id" data-deposit-percent="<?= APPOINTMENT_DEPOSIT_PERCENT ?>" required>
             <option value="">Choose a service</option>
-            <?php foreach ($services as $service): ?><option value="<?= (int) $service['id'] ?>" <?= $selectedService === (int) $service['id'] ? 'selected' : '' ?>><?= h($service['name']) ?> · $<?= h(number_format((float) $service['price'], 2)) ?> · <?= (int) $service['duration_minutes'] ?> min</option><?php endforeach; ?>
+            <?php foreach ($services as $service): ?><option value="<?= (int) $service['id'] ?>" data-price="<?= h(number_format((float) $service['price'], 2, '.', '')) ?>" <?= $selectedService === (int) $service['id'] ? 'selected' : '' ?>><?= h($service['name']) ?> · $<?= h(number_format((float) $service['price'], 2)) ?> · <?= (int) $service['duration_minutes'] ?> min<?= (int) $service['buffer_minutes'] > 0 ? ' + ' . (int) $service['buffer_minutes'] . ' min cleanup' : '' ?></option><?php endforeach; ?>
         </select>
         <label for="barber-id">Barber</label><select id="barber-id" name="barber_id" required>
             <option value="">Choose a barber</option>
@@ -87,11 +77,14 @@ page_start('Book an appointment');
             <?php if ($slots === []): ?><p class="empty-state">No open times were found. Try another date or barber.</p>
             <?php else: ?><div class="slot-grid"><?php foreach ($slots as $slot): ?><label class="slot-choice"><input type="radio" name="time" value="<?= h($slot) ?>" required <?= ($_POST['time'] ?? '') === $slot ? 'checked' : '' ?>><span><?= h(date('g:i A', strtotime($slot))) ?></span></label><?php endforeach; ?></div><?php endif; ?>
         </fieldset>
+        <small class="muted slot-note">Start times are offered every 15 minutes. Availability is checked again before the demo deposit is recorded.</small>
         <label for="phone">Phone (optional)</label><input id="phone" name="phone" type="tel" maxlength="40" autocomplete="tel" value="<?= h($_POST['phone'] ?? '') ?>">
-        <button class="button button-orange" type="submit" <?= $slots === [] ? 'disabled' : '' ?>>Confirm appointment</button>
+        <div class="booking-deposit-hint"><span class="payment-spark" aria-hidden="true">✦</span><div><strong>Demo deposit required</strong><small><?= APPOINTMENT_DEPOSIT_PERCENT ?>% now; the rest is due at the shop. No real payment is taken.</small></div><b data-booking-deposit>$0.00</b></div>
+        <button class="button button-orange" type="submit" <?= $slots === [] ? 'disabled' : '' ?>>Continue to demo payment <span aria-hidden="true">→</span></button>
     </form>
     <?php endif; ?>
     </div>
-    <aside class="booking-aside"><p class="eyebrow">BEFORE YOU BOOK</p><h2>Good timing<br><em>is everything.</em></h2><p>Appointments are reserved for the selected service length. Please cancel ahead of time if your plans change.</p><a href="customer_dashboard.php">View your appointments</a></aside>
+    <aside class="booking-aside"><p class="eyebrow">YOUR BOOKING, IN THREE STEPS</p><h2>Simple from<br><em>start to finish.</em></h2><div class="booking-steps"><p><span>01</span><strong>Choose a service and open time</strong></p><p><span>02</span><strong>Pay the demo deposit</strong></p><p><span>03</span><strong>Track your appointment</strong></p></div><div class="booking-payment-preview"><span>DEPOSIT PREVIEW</span><strong data-booking-deposit>$0.00</strong><small><?= APPOINTMENT_DEPOSIT_PERCENT ?>% of the selected service</small></div><p class="payment-demo-note">Demo only. No real card, wallet, or payment connection is used.</p><a href="customer_dashboard.php">View your appointments</a></aside>
 </section>
+<script src="public/client.js" defer></script>
 <?php page_end(); ?>

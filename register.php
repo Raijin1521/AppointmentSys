@@ -22,10 +22,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $error = 'The password confirmation does not match.';
     } else {
         try {
-            $insert = db()->prepare("INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'customer')");
+            $insert = db()->prepare("INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, 'user')");
             $insert->execute([$name, $email, password_hash($password, PASSWORD_DEFAULT)]);
             session_regenerate_id(true);
-            $_SESSION['user'] = ['id' => (int) db()->lastInsertId(), 'name' => $name, 'email' => $email, 'role' => 'customer'];
+            $_SESSION['user'] = ['id' => (int) db()->lastInsertId(), 'name' => $name, 'email' => $email, 'role' => 'user'];
             flash('success', 'Your account is ready. You can book an appointment now.');
             redirect('customer_dashboard.php');
         } catch (PDOException $exception) {

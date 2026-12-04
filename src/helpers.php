@@ -46,9 +46,9 @@ function current_user(): ?array
 function dashboard_for_role(string $role): string
 {
     return match ($role) {
-        'customer' => 'customer_dashboard.php',
-        'barber' => 'barber_dashboard.php',
+        'user' => 'customer_dashboard.php',
         'admin' => 'admin_dashboard.php',
+        'owner' => 'owner_dashboard.php',
         default => 'index.php',
     };
 }
@@ -59,7 +59,8 @@ function require_role(string ...$roles): array
 
     if ($user === null) {
         flash('error', 'Please log in to continue.');
-        redirect('login.php');
+        $loginWorkspace = in_array('owner', $roles, true) ? 'owner' : (in_array('admin', $roles, true) ? 'admin' : 'client');
+        redirect('login.php?workspace=' . $loginWorkspace);
     }
 
     if (!in_array($user['role'], $roles, true)) {
@@ -132,19 +133,23 @@ function page_start(string $title): void
         <meta charset="utf-8">
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <title><?= h($title) ?> | Corner Chair</title>
-        <link rel="stylesheet" href="public/styles.css">
+        <link rel="stylesheet" href="public/styles.css?v=<?= (int) filemtime(__DIR__ . '/../public/styles.css') ?>">
     </head>
     <body>
     <header class="site-header">
-        <a class="brand" href="index.php">CORNER<span>CHAIR</span></a>
+        <a class="brand" href="index.php?workspace=<?= h(APP_WORKSPACE) ?>">CORNER<span>CHAIR</span></a>
         <nav aria-label="Main navigation">
-            <a href="index.php#services">Services</a>
+            <?php if (APP_WORKSPACE === 'client'): ?><a href="index.php?workspace=<?= h(APP_WORKSPACE) ?>#services">Services</a><?php endif; ?>
             <?php if ($user === null): ?>
-                <a href="login.php">Log in</a>
-                <a class="nav-book" href="register.php">Create account</a>
+                <?php $pageName = basename((string) ($_SERVER['SCRIPT_NAME'] ?? '')); ?>
+                <?php if (APP_WORKSPACE === 'client'): ?>
+                    <?php if ($pageName !== 'login.php'): ?><a href="login.php?workspace=client">Log in</a><?php endif; ?>
+                    <?php if ($pageName !== 'login.php' && $pageName !== 'register.php'): ?><a class="nav-book" href="register.php">Create account</a><?php endif; ?>
+                <?php endif; ?>
             <?php else: ?>
                 <a href="<?= h(dashboard_for_role($user['role'])) ?>">Dashboard</a>
-                <form class="nav-form" method="post" action="logout.php">
+                <?php if (APP_WORKSPACE === 'admin'): ?><a href="login.php?workspace=owner" target="_blank" rel="noopener">Open owner tab</a><?php elseif (APP_WORKSPACE === 'owner'): ?><a href="login.php?workspace=admin" target="_blank" rel="noopener">Open admin tab</a><?php endif; ?>
+                <form class="nav-form" method="post" action="logout.php?workspace=<?= h(APP_WORKSPACE) ?>" data-confirm="You can sign in again at any time." data-confirm-title="Log out of this workspace?" data-confirm-label="Log out">
                     <?= csrf_field() ?>
                     <button class="nav-link" type="submit">Log out</button>
                 </form>
@@ -153,7 +158,7 @@ function page_start(string $title): void
     </header>
     <main class="page-main">
         <?php if ($notice !== null): ?>
-            <p class="notice notice-<?= h($notice['type']) ?>" role="status"><?= h($notice['message']) ?></p>
+            <p class="notice notice-<?= h($notice['type']) ?>" role="<?= $notice['type'] === 'availability' ? 'alert' : 'status' ?>" <?= $notice['type'] === 'availability' ? 'data-availability-popup' : '' ?>><?= h($notice['message']) ?></p>
         <?php endif; ?>
     <?php
 }
@@ -162,7 +167,8 @@ function page_end(): void
 {
     ?>
     </main>
-    <footer><a class="brand" href="index.php">CORNER<span>CHAIR</span></a><p>Appointments made easy.</p><span>© <?= date('Y') ?> CORNER CHAIR</span></footer>
+    <footer><a class="brand" href="index.php?workspace=<?= h(APP_WORKSPACE) ?>">CORNER<span>CHAIR</span></a><p>Appointments made easy.</p><span>© <?= date('Y') ?> CORNER CHAIR</span></footer>
+    <script src="public/app.js?v=<?= (int) filemtime(__DIR__ . '/../public/app.js') ?>" defer></script>
     </body>
     </html>
     <?php
@@ -186,6 +192,79 @@ function valid_time(string $time): bool
     return $parsed !== false && $parsed->format('H:i') === $time;
 }
 
+function appointment_slot_guidance(PDO $pdo, int $barberId, int $serviceId, string $date, string $time, ?int $excludeAppointmentId = null, bool $recurring = false): string
+{
+    $barberQuery = $pdo->prepare('SELECT name, is_active FROM barbers WHERE id = ?');
+    $barberQuery->execute([$barberId]);
+    $barber = $barberQuery->fetch();
+    if (!$barber || !(bool) $barber['is_active']) {
+        return 'That barber is unavailable for new bookings. Choose an active barber.';
+    }
+
+    if (!valid_date($date) || !valid_time($time)) {
+        return 'Choose a valid date and time, then try again.';
+    }
+
+    $start = new DateTimeImmutable($date . ' ' . $time);
+    $dateLabel = $start->format('D, M j');
+    $weekday = (int) $start->format('N');
+    $scheduleQuery = $pdo->prepare('SELECT start_time, end_time FROM barber_schedules WHERE barber_id = ? AND day_of_week = ?');
+    $scheduleQuery->execute([$barberId, $weekday]);
+    $hours = $scheduleQuery->fetch();
+    if (!$hours) {
+        return $barber['name'] . ' is not scheduled on ' . $dateLabel . ' (day off or no hours set). Choose another barber or date.';
+    }
+
+    $serviceQuery = $pdo->prepare('SELECT duration_minutes, buffer_minutes, is_active FROM services WHERE id = ?');
+    $serviceQuery->execute([$serviceId]);
+    $service = $serviceQuery->fetch();
+    if (!$service || !(bool) $service['is_active']) {
+        return 'That service is unavailable. Choose an active service and try again.';
+    }
+
+    $open = new DateTimeImmutable($date . ' ' . $hours['start_time']);
+    $close = new DateTimeImmutable($date . ' ' . $hours['end_time']);
+    $serviceEnd = $start->modify('+' . (int) $service['duration_minutes'] . ' minutes');
+    $blockedEnd = $serviceEnd->modify('+' . (int) $service['buffer_minutes'] . ' minutes');
+
+    if ($start <= new DateTimeImmutable()) {
+        $reason = 'That time has already passed. Choose a future time.';
+    } elseif ($start < $open || $blockedEnd > $close) {
+        $reason = $barber['name'] . ' works ' . $open->format('g:i A') . '–' . $close->format('g:i A') . ' on ' . $dateLabel . '. This service needs ' . (int) $service['duration_minutes'] . ' minutes plus ' . (int) $service['buffer_minutes'] . ' minutes for cleanup, so that start time is outside the available hours.';
+    } else {
+        $conflictQuery = $pdo->prepare("SELECT a.starts_at, a.ends_at, s.buffer_minutes FROM appointments a JOIN services s ON s.id = a.service_id WHERE a.barber_id = ? AND a.status <> 'cancelled' AND a.starts_at < ? AND DATE_ADD(a.ends_at, INTERVAL s.buffer_minutes MINUTE) > ?" . ($excludeAppointmentId !== null ? ' AND a.id <> ?' : '') . ' ORDER BY a.starts_at LIMIT 1');
+        $conflictParams = [$barberId, $blockedEnd->format('Y-m-d H:i:s'), $start->format('Y-m-d H:i:s')];
+        if ($excludeAppointmentId !== null) {
+            $conflictParams[] = $excludeAppointmentId;
+        }
+        $conflictQuery->execute($conflictParams);
+        $conflict = $conflictQuery->fetch();
+        if ($conflict) {
+            $reason = 'That time on ' . $dateLabel . ' overlaps another appointment or its cleanup buffer (' . date('g:i A', strtotime($conflict['starts_at'])) . '–' . date('g:i A', strtotime($conflict['ends_at'])) . ').';
+        } else {
+            $reason = 'That time is no longer available for this barber.';
+        }
+    }
+
+    $openTimes = available_start_times($pdo, $barberId, $serviceId, $date, $excludeAppointmentId);
+    if ($openTimes !== []) {
+        $laterTimes = array_values(array_filter($openTimes, static fn(string $slot): bool => $slot > $time));
+        $earlierTimes = array_values(array_filter($openTimes, static fn(string $slot): bool => $slot <= $time));
+        $suggestions = array_slice(array_merge($laterTimes, $earlierTimes), 0, 3);
+        $formatted = array_map(static fn(string $slot): string => (new DateTimeImmutable($date . ' ' . $slot))->format('g:i A'), $suggestions);
+        $reason .= ' Try these open times for this barber on ' . $dateLabel . ': ' . implode(', ', $formatted) . '.';
+    } else {
+        $reason .= ' No open times remain for this barber that day. Try another barber or date.';
+    }
+
+    if ($recurring) {
+        $reason .= ' The recurring series was not saved.';
+    } else {
+        $reason .= ' No appointment was saved.';
+    }
+
+    return $reason;
+}
 // Booking transactions lock this barber's schedule row so simultaneous requests serialize.
 function appointment_slot_is_available(
     PDO $pdo,
@@ -196,7 +275,7 @@ function appointment_slot_is_available(
     ?int $excludeAppointmentId = null,
     bool $allowPast = false
 ): bool {
-    if (!valid_date($date) || !preg_match('/^(?:[01]\d|2[0-3]):(?:00|30)$/', $time)) {
+    if (!valid_date($date) || !valid_time($time) || (int) substr($time, 3, 2) % 15 !== 0) {
         return false;
     }
 
@@ -209,8 +288,8 @@ function appointment_slot_is_available(
     $lock = $pdo->inTransaction() ? ' FOR UPDATE' : '';
     $schedule = $pdo->prepare(
         'SELECT s.start_time, s.end_time FROM barber_schedules s
-         JOIN users u ON u.id = s.barber_id
-         WHERE s.barber_id = ? AND s.day_of_week = ? AND u.role = \'barber\' AND u.is_active = 1' . $lock
+         JOIN barbers b ON b.id = s.barber_id
+         WHERE s.barber_id = ? AND s.day_of_week = ? AND b.is_active = 1' . $lock
     );
     $schedule->execute([$barberId, $weekday]);
     $hours = $schedule->fetch();
@@ -220,29 +299,31 @@ function appointment_slot_is_available(
     }
 
     $serviceLock = $pdo->inTransaction() ? ' FOR UPDATE' : '';
-    $service = $pdo->prepare('SELECT duration_minutes FROM services WHERE id = ? AND is_active = 1' . $serviceLock);
+    $service = $pdo->prepare('SELECT duration_minutes, buffer_minutes FROM services WHERE id = ? AND is_active = 1' . $serviceLock);
     $service->execute([$serviceId]);
-    $duration = $service->fetchColumn();
+    $serviceInfo = $service->fetch();
 
-    if ($duration === false) {
+    if (!$serviceInfo) {
         return false;
     }
 
-    $end = $start->modify('+' . (int) $duration . ' minutes');
+    $serviceEnd = $start->modify('+' . (int) $serviceInfo['duration_minutes'] . ' minutes');
+    $blockedEnd = $serviceEnd->modify('+' . (int) $serviceInfo['buffer_minutes'] . ' minutes');
     $opening = new DateTimeImmutable($date . ' ' . $hours['start_time']);
     $closing = new DateTimeImmutable($date . ' ' . $hours['end_time']);
 
-    if ($start < $opening || $end > $closing) {
+    if ($start < $opening || $blockedEnd > $closing) {
         return false;
     }
 
-    $sql = "SELECT id FROM appointments
-            WHERE barber_id = ? AND status <> 'cancelled'
-              AND starts_at < ? AND ends_at > ?";
-    $params = [$barberId, $end->format('Y-m-d H:i:s'), $start->format('Y-m-d H:i:s')];
+    $sql = "SELECT a.id FROM appointments a
+            JOIN services s ON s.id = a.service_id
+            WHERE a.barber_id = ? AND a.status <> 'cancelled'
+              AND a.starts_at < ? AND DATE_ADD(a.ends_at, INTERVAL s.buffer_minutes MINUTE) > ?";
+    $params = [$barberId, $blockedEnd->format('Y-m-d H:i:s'), $start->format('Y-m-d H:i:s')];
 
     if ($excludeAppointmentId !== null) {
-        $sql .= ' AND id <> ?';
+        $sql .= ' AND a.id <> ?';
         $params[] = $excludeAppointmentId;
     }
 
@@ -253,8 +334,8 @@ function appointment_slot_is_available(
     return $conflict->fetch() === false;
 }
 
-// Start times are offered in half-hour increments, but duration can vary by service.
-function available_start_times(PDO $pdo, int $barberId, int $serviceId, string $date): array
+// Start times are offered in 15-minute increments; service duration and cleanup buffers determine whether each one fits.
+function available_start_times(PDO $pdo, int $barberId, int $serviceId, string $date, ?int $excludeAppointmentId = null): array
 {
     if (!valid_date($date)) {
         return [];
@@ -274,18 +355,32 @@ function available_start_times(PDO $pdo, int $barberId, int $serviceId, string $
     $open = new DateTimeImmutable($date . ' ' . $hours['start_time']);
     $close = new DateTimeImmutable($date . ' ' . $hours['end_time']);
     $minute = (int) $open->format('i');
-    $offset = (30 - ($minute % 30)) % 30;
+    $offset = (15 - ($minute % 15)) % 15;
     if ($offset > 0) {
         $open = $open->modify('+' . $offset . ' minutes');
     }
     $slots = [];
 
-    for ($slot = $open; $slot < $close; $slot = $slot->modify('+30 minutes')) {
+    for ($slot = $open; $slot < $close; $slot = $slot->modify('+15 minutes')) {
         $time = $slot->format('H:i');
-        if (appointment_slot_is_available($pdo, $barberId, $serviceId, $date, $time)) {
+        if (appointment_slot_is_available($pdo, $barberId, $serviceId, $date, $time, $excludeAppointmentId)) {
             $slots[] = $time;
         }
     }
 
     return $slots;
+}
+
+function record_admin_activity(PDO $pdo, array $actor, string $action, string $entityType, ?int $entityId, string $details = ''): void
+{
+    $statement = $pdo->prepare('INSERT INTO admin_activity (actor_id, action, entity_type, entity_id, details) VALUES (?, ?, ?, ?, ?)');
+    $statement->execute([$actor['id'], $action, $entityType, $entityId, mb_substr($details, 0, 1000)]);
+}
+
+function refund_demo_deposit(PDO $pdo, int $appointmentId): bool
+{
+    $refund = $pdo->prepare("UPDATE appointment_deposits SET status = 'refunded', refunded_at = CURRENT_TIMESTAMP WHERE appointment_id = ? AND status = 'paid'");
+    $refund->execute([$appointmentId]);
+
+    return $refund->rowCount() === 1;
 }
