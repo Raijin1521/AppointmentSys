@@ -377,10 +377,94 @@ function record_admin_activity(PDO $pdo, array $actor, string $action, string $e
     $statement->execute([$actor['id'], $action, $entityType, $entityId, mb_substr($details, 0, 1000)]);
 }
 
+function complete_appointment_with_demo_payment(PDO $pdo, int $appointmentId, ?int $actorId = null, bool $onlyWhenDue = false): bool
+{
+    $ownsTransaction = !$pdo->inTransaction();
+    if ($ownsTransaction) {
+        $pdo->beginTransaction();
+    }
+
+    try {
+        $appointmentQuery = $pdo->prepare('SELECT a.status, a.ends_at, a.customer_name, s.price FROM appointments a JOIN services s ON s.id = a.service_id WHERE a.id = ? FOR UPDATE');
+        $appointmentQuery->execute([$appointmentId]);
+        $appointment = $appointmentQuery->fetch();
+        $completableStatuses = $onlyWhenDue ? ['pending', 'confirmed'] : ['pending', 'confirmed', 'no_show'];
+        if (!$appointment || !in_array($appointment['status'], $completableStatuses, true)) {
+            if ($ownsTransaction) $pdo->commit();
+            return false;
+        }
+
+        if ($onlyWhenDue && new DateTimeImmutable($appointment['ends_at']) > new DateTimeImmutable()) {
+            if ($ownsTransaction) $pdo->commit();
+            return false;
+        }
+
+        $depositQuery = $pdo->prepare('SELECT service_total, amount, status FROM appointment_deposits WHERE appointment_id = ? FOR UPDATE');
+        $depositQuery->execute([$appointmentId]);
+        $deposit = $depositQuery->fetch();
+        $serviceTotal = $deposit ? (float) $deposit['service_total'] : (float) $appointment['price'];
+        $depositPaid = $deposit && $deposit['status'] === 'paid' ? (float) $deposit['amount'] : 0.0;
+        $remainder = round(max(0, $serviceTotal - $depositPaid), 2);
+        $paymentType = $depositPaid > 0 ? 'balance' : 'full';
+
+        if ($remainder > 0) {
+            $existingPayment = $pdo->prepare('SELECT id FROM appointment_payments WHERE appointment_id = ? AND payment_type = ? FOR UPDATE');
+            $existingPayment->execute([$appointmentId, $paymentType]);
+            if (!$existingPayment->fetchColumn()) {
+                $reference = 'AUTO-' . strtoupper(bin2hex(random_bytes(10)));
+                $payment = $pdo->prepare("INSERT INTO appointment_payments (appointment_id, payment_type, payment_method, amount, reference_code, status) VALUES (?, ?, 'demo_auto', ?, ?, 'paid')");
+                $payment->execute([$appointmentId, $paymentType, $remainder, $reference]);
+            }
+        }
+
+        $complete = $pdo->prepare("UPDATE appointments SET status = 'completed' WHERE id = ? AND status IN ('pending', 'confirmed', 'no_show')");
+        $complete->execute([$appointmentId]);
+        if ($complete->rowCount() !== 1) {
+            if ($ownsTransaction) $pdo->rollBack();
+            return false;
+        }
+
+        $queue = $pdo->prepare("UPDATE walk_in_queue SET status = 'served' WHERE appointment_id = ? AND status = 'scheduled'");
+        $queue->execute([$appointmentId]);
+        $action = $onlyWhenDue ? 'auto completed' : 'completed';
+        $details = ($onlyWhenDue ? 'Scheduled end reached' : 'Marked completed by admin')
+            . ' | demo payment recorded $' . number_format($serviceTotal, 2)
+            . ' (deposit $' . number_format($depositPaid, 2) . ', remaining $' . number_format($remainder, 2) . ')';
+        $activity = $pdo->prepare('INSERT INTO admin_activity (actor_id, action, entity_type, entity_id, details) VALUES (?, ?, ?, ?, ?)');
+        $activity->execute([$actorId, $action, 'appointment', $appointmentId, mb_substr($details, 0, 1000)]);
+
+        if ($ownsTransaction) $pdo->commit();
+        return true;
+    } catch (Throwable $exception) {
+        if ($ownsTransaction && $pdo->inTransaction()) $pdo->rollBack();
+        throw $exception;
+    }
+}
+
+function auto_complete_due_appointments(PDO $pdo, ?int $actorId = null): int
+{
+    $cutoff = (new DateTimeImmutable())->format('Y-m-d H:i:s');
+    $enabledAt = $pdo->query('SELECT enabled_at FROM appointment_automation WHERE id = 1')->fetchColumn();
+    $due = $pdo->prepare("SELECT id FROM appointments WHERE status IN ('pending', 'confirmed') AND ends_at <= ? AND ends_at >= ? ORDER BY ends_at, id LIMIT 100");
+    $due->execute([$cutoff, $enabledAt ?: $cutoff]);
+    $appointmentIds = array_map('intval', $due->fetchAll(PDO::FETCH_COLUMN));
+    $completed = 0;
+
+    foreach ($appointmentIds as $appointmentId) {
+        if (complete_appointment_with_demo_payment($pdo, $appointmentId, $actorId, true)) {
+            $completed++;
+        }
+    }
+
+    return $completed;
+}
+
 function refund_demo_deposit(PDO $pdo, int $appointmentId): bool
 {
     $refund = $pdo->prepare("UPDATE appointment_deposits SET status = 'refunded', refunded_at = CURRENT_TIMESTAMP WHERE appointment_id = ? AND status = 'paid'");
     $refund->execute([$appointmentId]);
+    $paymentRefund = $pdo->prepare("UPDATE appointment_payments SET status = 'refunded', refunded_at = CURRENT_TIMESTAMP WHERE appointment_id = ? AND status = 'paid'");
+    $paymentRefund->execute([$appointmentId]);
 
-    return $refund->rowCount() === 1;
+    return $refund->rowCount() === 1 || $paymentRefund->rowCount() > 0;
 }

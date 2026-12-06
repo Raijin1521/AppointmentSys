@@ -28,13 +28,16 @@ For a fresh install, import just one SQL file: `db/schema.sql`. It creates the d
 
 Back up the `barber_shop` database in phpMyAdmin first. Import the migration files that your database has not already received. Each migration is a one-time change; do not run the same migration twice.
 
-If this is the original database where barber accounts were stored in the `users` table, import all five migrations in this order:
+If this is the original database where barber accounts were stored in the `users` table, import all six migrations in this order:
 
 1. `db/migrate_roles_and_barbers.sql` - moves barber staff into the `barbers` table and updates account roles.
 2. `db/migrate_admin_calendar_features.sql` - adds cleanup buffers, recurring bookings, and the walk-in queue.
 3. `db/migrate_staff_reports_status.sql` - adds barber specialties and the Confirmed appointment status.
 4. `db/migrate_admin_operations.sql` - adds the admin activity log.
 5. `db/migrate_demo_deposits.sql` - adds the local simulated-deposit records.
+6. `db/migrate_automatic_demo_payments.sql` - adds the payment ledger and copies existing demo deposits into it. Run once after the other migrations to enable automatic simulated settlement and payment-based reports.
+
+If you imported an earlier copy of `migrate_automatic_demo_payments.sql` before this automatic-settlement update, import the updated file once more. It uses `IF NOT EXISTS`/`INSERT IGNORE` and will not duplicate existing deposits. It also records when automatic settlement was enabled, so older overdue appointments are left unchanged.
 
 If `migrate_roles_and_barbers.sql` was already applied, skip it and import only the remaining migrations that are still missing. In phpMyAdmin, choose **Import**, select one `.sql` file, click **Go**, wait for success, then repeat for the next file. Do not import `schema.sql` over an existing database.
 
@@ -98,7 +101,9 @@ For a standing appointment, choose **Weekly** or **Every two weeks**, then set *
 
 Use the **Guests waiting** panel to add a walk-in with their name, phone, service, and optional preferred barber. When a chair is available, select **Schedule** beside that guest. Their details fill into the booking form on the same page; choose a date and time, then submit. The guest moves to **Scheduled** only after the booking succeeds. If the barber or time conflicts, the guest stays in the waiting queue. You can also book a guest directly from the form without adding them to the queue first.
 
-Use **Calendar** for existing appointments: review daily, weekly, or list views, change statuses, reschedule, cancel, or export bookings.
+Use **Calendar** for existing appointments: review daily, weekly, or list views, change statuses, reschedule, cancel, or export bookings. Keep an admin tab open during shop hours. It checks every 30 seconds and, at an appointment's scheduled end, records a simulated payment, marks the booking Completed, and changes a linked walk-in to Served. Refreshing the admin page also checks overdue appointments. Mark a guest No-show before the scheduled end if they did not arrive.
+
+The payment at service end is a local demo ledger entry; it does not charge a card or wallet. A client's simulated 30% deposit is recorded at checkout, then the remaining balance is recorded automatically when the service is scheduled to finish. If there was no deposit, the full service price is recorded as a simulated payment. This timing is based on the appointment end time, so it does not verify that a haircut actually took place. The admin should mark No-show when appropriate. Appointments that had already ended before automatic settlement was enabled are not auto-completed retroactively.
 
 ### Find, update, reschedule, or cancel bookings
 
@@ -115,12 +120,13 @@ Cancelled appointments no longer block a time slot. Completed appointments count
 
 ## Read the Admin Reports
 
-- The **Overview** page shows today's non-cancelled appointments, pending requests, completed cuts, and estimated revenue from completed services.
-- The Reports page includes a seven-day digital graph of completed service value and cut counts. It estimates revenue from current service prices; it does not show payments received.
-- **Barber workload** shows each barber's appointment counts, booked service time, and completed-service value for the same seven-day period.
-- **Recent admin activity** records appointment creation, edits, status changes, cancellations, recurring-series cancellations, and barber profile changes.
+- The admin **Reports** page is operational: its Daily operations report shows one selected day's appointment outcomes, walk-in queue counts, demo deposits, settlements, and refunds.
+- **Barber workload** compares scheduled shift hours with appointment service time, and shows booking and completion counts for the last fifteen days.
+- **Popular services** and **Busiest start times** show what clients booked and when during the same fifteen-day period.
+- **Recent shop activity** records changes made by admins and clients.
+- The revenue graph and monthly payment overview are on the separate, owner-only dashboard. Admins cannot open the owner dashboard, and the owner cannot open admin reports.
 
-Revenue is an estimate using the current service catalog price. It does not record payments or expenses.
+Payment totals are simulated local demo records, not real money received. The app does not track expenses or calculate profit.
 
 ## Useful Links
 

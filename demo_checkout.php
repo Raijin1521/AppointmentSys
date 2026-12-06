@@ -163,6 +163,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $reference = 'DEMO-' . strtoupper(bin2hex(random_bytes(5)));
                     $saveDeposit = $pdo->prepare('INSERT INTO appointment_deposits (appointment_id, service_total, amount, payment_method, reference_code) VALUES (?, ?, ?, ?, ?)');
                     $saveDeposit->execute([$appointmentId, $booking['price'], $depositAmount, $paymentMethod, $reference]);
+                    $savePayment = $pdo->prepare("INSERT INTO appointment_payments (appointment_id, payment_type, payment_method, amount, reference_code, status) VALUES (?, 'deposit', ?, ?, ?, 'paid')");
+                    $savePayment->execute([$appointmentId, $paymentMethod, $depositAmount, $reference]);
                     $eventAction = $existingAppointmentId > 0 ? 'client paid deposit' : 'client booked';
                     $paymentLabel = $paymentMethod === 'demo_wallet' ? 'Demo wallet' : 'Demo card';
                     $eventDetails = $booking['service_name'] . ' with ' . $booking['barber_name'] . ' on '
